@@ -22,8 +22,9 @@ no GPL dependencies.
 - **Focused writing**: source, focus, typewriter, and read-only modes; undo and
   redo, find and replace, and Enter continuation with hanging indents for
   lists, tasks, and blockquotes; an editor context menu, a floating format
-  strip over the selection, a `/` quick-insert popup at the start of a line,
-  and delimiters that wrap the selection as you type them.
+  strip over the selection (inline formats and list/task/quote conversion),
+  a `/` quick-insert popup at the start of a line, and delimiters that wrap
+  the selection as you type them.
 - **Workspaces and navigation**: drag-to-reorder tabs, multiple windows, a file
   tree, a document outline that follows scrolling, command palette (75
   commands), folder search, version history, recent files, and drag-and-drop

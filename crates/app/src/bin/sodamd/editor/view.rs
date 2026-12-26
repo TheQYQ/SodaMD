@@ -928,11 +928,22 @@ pub(super) fn edit_cursor_rects(
         (cr.secondary, cr.primary)
     };
     let selection = if lo.ccursor.index < hi.ccursor.index {
-        let rect = galley
+        let mut rect = galley
             .pos_from_ccursor(lo.ccursor)
-            .union(galley.pos_from_ccursor(hi.ccursor))
-            .translate(galley_pos.to_vec2())
-            .intersect(clip);
+            .union(galley.pos_from_ccursor(hi.ccursor));
+        if lo.rcursor.row != hi.rcursor.row {
+            // A multi-row selection paints to the end of its first row and
+            // from the start of its last row. When both cursors sit on a line
+            // start (selecting whole lines), their rects alone have zero
+            // width; the row extents give the selection a real bounding box.
+            if let Some(row) = galley.rows.get(lo.rcursor.row) {
+                rect.max.x = rect.max.x.max(row.rect.right());
+            }
+            if let Some(row) = galley.rows.get(hi.rcursor.row) {
+                rect.min.x = rect.min.x.min(row.rect.left());
+            }
+        }
+        let rect = rect.translate(galley_pos.to_vec2()).intersect(clip);
         rect.is_positive().then_some(rect)
     } else {
         None
@@ -2058,6 +2069,97 @@ pub fn select_chars(ctx: &egui::Context, id: egui::Id, range: Range<usize>, focu
         table_grid::request_selection(ctx, id, range, focus);
     } else {
         store_char_selection(ctx, id, range);
+    }
+}
+
+/// Inline formats that cover a selection, for the floating toolbar's active
+/// states.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectionFormats {
+    pub strong: bool,
+    pub emphasis: bool,
+    pub strikethrough: bool,
+    pub inline_code: bool,
+    pub inline_math: bool,
+    pub link: bool,
+}
+
+/// The inline formats covering every non-whitespace character of `selection`.
+/// Huge selections return none so the toolbar never walks a whole document on
+/// every frame.
+pub fn selection_formats(
+    ctx: &egui::Context,
+    tab: &Tab,
+    selection: Range<usize>,
+) -> SelectionFormats {
+    let text = &tab.text;
+    let chars = text.chars().count();
+    let start = selection.start.min(chars);
+    let end = selection.end.min(chars);
+    if start >= end || end - start > 4096 {
+        return SelectionFormats::default();
+    }
+    let byte_start = byte_at(text, start);
+    let byte_end = byte_at(text, end);
+    let cached = document_spans(ctx, edit_id(tab.id), tab, false);
+    let spans = &cached.spans;
+    let mut span_at = spans.partition_point(|span| span.range.end <= byte_start);
+    let (mut strong, mut emphasis, mut strikethrough) = (true, true, true);
+    let (mut inline_code, mut inline_math, mut link) = (true, true, true);
+    let mut seen = false;
+    for (offset, ch) in text[byte_start..byte_end].char_indices() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        let at = byte_start + offset;
+        while span_at < spans.len() && spans[span_at].range.end <= at {
+            span_at += 1;
+        }
+        let style = spans
+            .get(span_at)
+            .filter(|span| span.range.start <= at)
+            .map(|span| span.style);
+        seen = true;
+        strong &= style.is_some_and(|style| style.strong);
+        emphasis &= style.is_some_and(|style| style.emphasis);
+        strikethrough &= style.is_some_and(|style| style.strikethrough);
+        inline_code &= style.is_some_and(|style| style.inline_code);
+        inline_math &= style.is_some_and(|style| style.math);
+        link &= style.is_some_and(|style| style.link);
+    }
+    if !seen {
+        return SelectionFormats::default();
+    }
+    SelectionFormats {
+        strong,
+        emphasis,
+        strikethrough,
+        inline_code,
+        inline_math,
+        link,
+    }
+}
+
+/// Re-requests keyboard focus for the widget that owned it in this tab,
+/// without moving its selection. A click on a floating control blurs the
+/// editor; this hands focus straight back.
+pub fn refocus(ctx: &egui::Context, tab: &Tab) {
+    let id = edit_id(tab.id);
+    let state = table_grid::load_state(ctx, id);
+    let target = if state.segmented {
+        state
+            .active_cell
+            .map(|cell| table_grid::cell_id(id, state.epoch, cell))
+            .or_else(|| {
+                state
+                    .active_segment
+                    .map(|index| table_grid::segment_id(id, state.epoch, index))
+            })
+    } else {
+        Some(id)
+    };
+    if let Some(target) = target {
+        ctx.memory_mut(|memory| memory.request_focus(target));
     }
 }
 
@@ -5403,6 +5505,24 @@ mod tests {
         let content_start = char_index(&tab.text, row_start + 3);
         assert_eq!(super::selection(&ctx, id), content_start..content_start);
         assert!(super::has_editor_focus(&ctx, id));
+    }
+
+    #[test]
+    fn whole_line_multiline_selection_has_a_rect() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let tokens = Tokens::light();
+        let mut images = Images::default();
+        let mut tab = crate::tabs::Tab::new(142);
+        tab.text = "first line\nsecond line\n".to_owned();
+        let id = edit_id(tab.id);
+        let page = Page::default();
+        let _ = virtual_run(&ctx, &mut tab, &tokens, &mut images, &page, 0.0, vec![]);
+        let chars = tab.text.chars().count();
+        super::select_chars(&ctx, id, 0..chars, true);
+        let _ = virtual_run(&ctx, &mut tab, &tokens, &mut images, &page, 0.02, vec![]);
+        let rect = tab.selection_rect.expect("full-line selection rect");
+        assert!(rect.width() > 0.0 && rect.height() > 0.0, "{rect:?}");
     }
 
     #[test]
