@@ -7167,6 +7167,167 @@ mod tests {
         );
     }
 
+    /// One frame of the editor with the floating selection toolbar on top, in
+    /// the same order `Shell::update` draws them.
+    fn toolbar_frame(
+        ctx: &egui::Context,
+        shell: &mut Shell,
+        images: &mut editor::images::Images,
+        events: Vec<egui::Event>,
+    ) {
+        let tokens = sodamd_theme::Tokens::light();
+        let mut input = raw_input(events);
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900.0, 700.0),
+        ));
+        shell.filter_ime_input(&mut input.events, input.focused);
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                editor::show(
+                    ui,
+                    &mut shell.tabs[0],
+                    &tokens,
+                    16.0,
+                    &editor::Page::default(),
+                    images,
+                );
+            });
+            shell.selection_toolbar(ctx, &tokens);
+        });
+    }
+
+    /// Clicks a toolbar button the way a user does: settle a frame so the bar
+    /// is laid out, press, then release on the same spot.
+    fn click_toolbar_button(
+        ctx: &egui::Context,
+        shell: &mut Shell,
+        images: &mut editor::images::Images,
+        marker: &'static str,
+    ) {
+        toolbar_frame(ctx, shell, images, vec![]);
+        let pos = ctx
+            .read_response(egui::Id::new(("selection toolbar", marker)))
+            .unwrap_or_else(|| panic!("toolbar button {marker:?} was laid out"))
+            .rect
+            .center();
+        toolbar_frame(
+            ctx,
+            shell,
+            images,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        toolbar_frame(
+            ctx,
+            shell,
+            images,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+
+    #[test]
+    fn selection_toolbar_click_formats_and_keeps_the_selection() {
+        let ctx = ime_test_ctx();
+        let (mut shell, id) = shell_with_tab(52, "hello world");
+        let mut images = editor::images::Images::default();
+        editor_frame(&ctx, &mut shell, &mut images, vec![], |ctx| {
+            editor::select_chars(ctx, id, 0..5, true)
+        });
+        toolbar_frame(&ctx, &mut shell, &mut images, vec![]);
+        click_toolbar_button(&ctx, &mut shell, &mut images, "B");
+        assert_eq!(shell.tabs[0].text, "**hello** world");
+        assert_eq!(editor::selection(&ctx, id), 2..7);
+        assert!(
+            ctx.memory(|memory| memory.has_focus(id)),
+            "the editor must take focus back after a toolbar click"
+        );
+    }
+
+    #[test]
+    fn selection_toolbar_converts_selection_to_lists_and_quote() {
+        let ctx = ime_test_ctx();
+        let (mut shell, id) = shell_with_tab(53, "one\ntwo\nthree");
+        let mut images = editor::images::Images::default();
+        editor_frame(&ctx, &mut shell, &mut images, vec![], |ctx| {
+            editor::select_chars(ctx, id, 0..13, true)
+        });
+        toolbar_frame(&ctx, &mut shell, &mut images, vec![]);
+        click_toolbar_button(&ctx, &mut shell, &mut images, "1.");
+        assert_eq!(shell.tabs[0].text, "1. one\n2. two\n3. three");
+        click_toolbar_button(&ctx, &mut shell, &mut images, "•");
+        assert_eq!(shell.tabs[0].text, "- one\n- two\n- three");
+        click_toolbar_button(&ctx, &mut shell, &mut images, "[ ]");
+        assert_eq!(shell.tabs[0].text, "- [ ] one\n- [ ] two\n- [ ] three");
+        click_toolbar_button(&ctx, &mut shell, &mut images, ">");
+        assert_eq!(
+            shell.tabs[0].text,
+            "> - [ ] one\n> - [ ] two\n> - [ ] three"
+        );
+    }
+
+    #[test]
+    fn selection_toolbar_click_works_on_table_documents() {
+        let ctx = ime_test_ctx();
+        let text = "plain text\n\n| a | b |\n| --- | --- |\n| c | d |\n";
+        let (mut shell, id) = shell_with_tab(55, text);
+        let mut images = editor::images::Images::default();
+        editor_frame(&ctx, &mut shell, &mut images, vec![], |_| {});
+        editor::select_chars(&ctx, id, 0..5, true);
+        editor_frame(&ctx, &mut shell, &mut images, vec![], |_| {});
+        toolbar_frame(&ctx, &mut shell, &mut images, vec![]);
+        click_toolbar_button(&ctx, &mut shell, &mut images, "B");
+        assert!(shell.tabs[0].text.starts_with("**plain** text"));
+        assert_eq!(editor::selection(&ctx, id), 2..7);
+        toolbar_frame(&ctx, &mut shell, &mut images, vec![]);
+        assert!(
+            editor::has_text_focus(&ctx, id),
+            "the focused segment must take focus back after a toolbar click"
+        );
+    }
+
+    #[test]
+    fn selection_formats_report_inline_styles_covering_the_selection() {
+        let ctx = ime_test_ctx();
+        let (shell, _) = shell_with_tab(54, "**bold** *em* `code` $x$");
+        let mut formats = editor::SelectionFormats::default();
+        let _ = ctx.run(raw_input(vec![]), |ctx| {
+            formats = editor::selection_formats(ctx, &shell.tabs[0], 2..6);
+        });
+        assert!(formats.strong && !formats.emphasis && !formats.inline_code);
+        let _ = ctx.run(raw_input(vec![]), |ctx| {
+            formats = editor::selection_formats(ctx, &shell.tabs[0], 10..12);
+        });
+        assert!(formats.emphasis && !formats.strong);
+        let _ = ctx.run(raw_input(vec![]), |ctx| {
+            formats = editor::selection_formats(ctx, &shell.tabs[0], 15..19);
+        });
+        assert!(formats.inline_code && !formats.inline_math);
+        let _ = ctx.run(raw_input(vec![]), |ctx| {
+            formats = editor::selection_formats(ctx, &shell.tabs[0], 22..23);
+        });
+        assert!(formats.inline_math);
+        let _ = ctx.run(raw_input(vec![]), |ctx| {
+            formats = editor::selection_formats(ctx, &shell.tabs[0], 2..11);
+        });
+        assert!(
+            !formats.strong && !formats.emphasis,
+            "a selection mixing styled and plain text is not fully formatted"
+        );
+    }
+
     #[test]
     fn pending_close_survives_earlier_tab_removal_without_panic() {
         let mut shell = Shell::blank(sodamd_config::Preferences::default());

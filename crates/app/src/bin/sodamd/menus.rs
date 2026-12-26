@@ -1167,7 +1167,8 @@ impl Shell {
         });
     }
 
-    /// Floating inline-format strip centered above a non-empty text selection.
+    /// Floating inline-format and block-conversion strip centered above a
+    /// non-empty text selection.
     pub(crate) fn selection_toolbar(&mut self, ctx: &egui::Context, tokens: &Tokens) {
         if self.readonly
             || self.source
@@ -1179,50 +1180,115 @@ impl Shell {
         {
             return;
         }
-        if ctx.input(|input| input.pointer.primary_down()) {
+        let toolbar_id = egui::Id::new("selection format toolbar");
+        let layer = egui::LayerId::new(egui::Order::Foreground, toolbar_id);
+        let previous = ctx.memory(|memory| {
+            if memory.areas().is_visible(&layer) {
+                memory.area_rect(toolbar_id)
+            } else {
+                None
+            }
+        });
+        let pointer = ctx.input(|input| input.pointer.interact_pos());
+        let pointer_in_bar = pointer
+            .zip(previous)
+            .is_some_and(|(pos, rect)| rect.contains(pos));
+        let pointer_down = ctx.input(|input| input.pointer.primary_down());
+        let pressing_bar = pointer_in_bar
+            && ctx.input(|input| input.pointer.any_down() || input.pointer.any_released());
+        // While dragging a new selection the bar hides; a press on the bar
+        // itself must keep it laid out so the button receives the click.
+        if pointer_down && !pointer_in_bar {
             return;
         }
-        let Some(sel_rect) = self.active_tab().and_then(|tab| tab.selection_rect) else {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let tab_id = tab.id;
+        let selection_rect = tab.selection_rect;
+        let selection = editor::selection(ctx, editor::edit_id(tab_id));
+        let formats: editor::SelectionFormats =
+            editor::selection_formats(ctx, tab, selection.clone());
+        let bullet_active = commands::line_prefix_active(&tab.text, selection.clone(), "- ");
+        let ordered_active = commands::line_prefix_active(&tab.text, selection.clone(), "1. ");
+        let task_active = commands::line_prefix_active(&tab.text, selection.clone(), "- [ ] ");
+        let quote_active = commands::line_prefix_active(&tab.text, selection.clone(), "> ");
+        if pressing_bar {
+            editor::refocus(ctx, tab);
+        }
+        let (pos, pivot) = if let Some(rect) = selection_rect {
+            let gap = tokens.control.space_sm;
+            if rect.top() > 96.0 {
+                (
+                    egui::pos2(rect.center().x, rect.top() - gap),
+                    egui::Align2::CENTER_BOTTOM,
+                )
+            } else {
+                (
+                    egui::pos2(rect.center().x, rect.bottom() + gap),
+                    egui::Align2::CENTER_TOP,
+                )
+            }
+        } else if pressing_bar && let Some(rect) = previous {
+            // The press blurred the editor, so its selection rectangle is gone
+            // for this frame; keep the bar exactly where it was drawn.
+            (rect.min, egui::Align2::LEFT_TOP)
+        } else {
             return;
         };
         let s = strings(self.lang);
-        let bar_w = 216.0_f32;
-        let x = (sel_rect.center().x - bar_w * 0.5).max(8.0);
-        let y = if sel_rect.top() > 96.0 {
-            sel_rect.top() - 36.0
-        } else {
-            sel_rect.bottom() + 6.0
-        };
+        let inline = [
+            ("B", s.item_bold, Command::Bold, formats.strong),
+            ("I", s.item_italic, Command::Italic, formats.emphasis),
+            (
+                "S",
+                s.item_strikethrough,
+                Command::Strikethrough,
+                formats.strikethrough,
+            ),
+            (
+                "</>",
+                s.item_inline_code,
+                Command::InlineCode,
+                formats.inline_code,
+            ),
+            (
+                "$$",
+                s.item_inline_math,
+                Command::InlineMath,
+                formats.inline_math,
+            ),
+            ("→", s.item_link, Command::Link, formats.link),
+        ];
+        let blocks = [
+            ("•", s.item_bullet_list, Command::BulletList, bullet_active),
+            (
+                "1.",
+                s.item_ordered_list,
+                Command::OrderedList,
+                ordered_active,
+            ),
+            ("[ ]", s.item_task_list, Command::TaskList, task_active),
+            (">", s.item_block_quote, Command::BlockQuote, quote_active),
+        ];
         let mut chosen = None;
-        egui::Area::new(egui::Id::new("selection format toolbar"))
+        egui::Area::new(toolbar_id)
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(x, y))
+            .pivot(pivot)
+            .fixed_pos(pos)
             .constrain(true)
             .show(ctx, |ui| {
                 style::overlay_frame(tokens, tokens.control.space_xs).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        for (marker, label, cmd) in [
-                            ("B", s.item_bold, Command::Bold),
-                            ("I", s.item_italic, Command::Italic),
-                            ("S", s.item_strikethrough, Command::Strikethrough),
-                            ("</>", s.item_inline_code, Command::InlineCode),
-                            ("$$", s.item_inline_math, Command::InlineMath),
-                            ("→", s.item_link, Command::Link),
-                        ] {
-                            let btn = egui::Button::new(
-                                RichText::new(marker)
-                                    .small()
-                                    .color(style::color(tokens.colors.text)),
-                            )
-                            .frame(false)
-                            .min_size(egui::vec2(28.0, 22.0));
-                            if ui
-                                .add(btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(label)
-                                .clicked()
-                            {
+                        for (marker, label, cmd, active) in inline {
+                            if toolbar_button(ui, tokens, marker, label, active) {
+                                chosen = Some(cmd);
+                            }
+                        }
+                        super::widgets::vertical_rule(ui, tokens);
+                        for (marker, label, cmd, active) in blocks {
+                            if toolbar_button(ui, tokens, marker, label, active) {
                                 chosen = Some(cmd);
                             }
                         }
@@ -1416,6 +1482,54 @@ impl Shell {
             .and_then(|tab| apply_slash_text(&tab.text, trigger, action));
         self.apply_outcome(ctx, id, outcome);
     }
+}
+
+/// One compact button of the floating selection toolbar. A stable id lets
+/// tests (and egui's animation state) address each button by its glyph.
+fn toolbar_button(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    marker: &'static str,
+    label: &'static str,
+    active: bool,
+) -> bool {
+    let control = &tokens.control;
+    let colors = &tokens.colors;
+    let size = egui::vec2(control.hit_min, control.hit_min - control.space_xs);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let id = egui::Id::new(("selection toolbar", marker));
+    let enabled = ui.is_enabled();
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, active, label)
+    });
+    if ui.is_rect_visible(rect) {
+        let hover_t = style::motion(ui.ctx(), id.with("hover"), response.hovered(), tokens);
+        let active_t = style::motion(ui.ctx(), id.with("active"), active, tokens);
+        if active_t > 0.0 {
+            ui.painter().rect_filled(
+                rect,
+                egui::Rounding::same(control.radius_small),
+                style::fade(colors.accent_soft, active_t),
+            );
+        } else if hover_t > 0.0 {
+            ui.painter().rect_filled(
+                rect,
+                egui::Rounding::same(control.radius_small),
+                style::fade(colors.surface_alt, hover_t),
+            );
+        }
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            marker,
+            egui::FontId::new(tokens.typography.ui, egui::FontFamily::Proportional),
+            style::blend(colors.text, colors.accent_text, active_t),
+        );
+    }
+    response.on_hover_text(label).clicked()
 }
 
 /// Persistent UI state for the `/` slash quick-insert menu.
