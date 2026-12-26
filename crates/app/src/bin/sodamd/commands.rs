@@ -87,31 +87,146 @@ pub fn toggle_wrap(text: &str, selection: Range<usize>, prefix: &str, suffix: &s
 /// a bullet, one `>` level for a quote. The prefix is removed when every
 /// touched line matches; otherwise the missing lines get it, and a marker of
 /// another list kind is replaced instead of stacking a second one.
+///
+/// Ordered lists number their items sequentially (restarting at each nesting
+/// level), and a multi-line list selection leaves blank separator lines alone
+/// so converting paragraphs does not create empty list items.
 pub fn toggle_line_prefix(text: &str, selection: Range<usize>, prefix: &str) -> Outcome {
     let selection = clamped(text, selection);
     let (first, last) = touched(text, &selection);
     let lines = lines(text);
-    let remove =
-        (first..=last).all(|i| block_prefix_range(&text[lines[i].0..lines[i].1], prefix).is_some());
+    let quote = prefix.trim_end() == ">";
+    let skip_blank = !quote && first < last;
+    let is_blank = |index: usize| text[lines[index].0..lines[index].1].trim().is_empty();
+    let mut any = false;
+    let mut all = true;
+    for index in first..=last {
+        if skip_blank && is_blank(index) {
+            continue;
+        }
+        any = true;
+        if block_prefix_range(&text[lines[index].0..lines[index].1], prefix).is_none() {
+            all = false;
+            break;
+        }
+    }
+    let remove = any && all;
+    let ordered = prefix.starts_with(|ch: char| ch.is_ascii_digit());
+    let mut counters: Vec<(String, usize)> = Vec::new();
 
     edit_lines(text, first, last, |line| {
+        if skip_blank && line.trim().is_empty() {
+            return line.to_string();
+        }
+        if remove {
+            return match block_prefix_range(line, prefix) {
+                Some(range) => format!("{}{}", &line[..range.start], &line[range.end..]),
+                None => line.to_string(),
+            };
+        }
+        if ordered {
+            let at = list_context_end(line);
+            let number = next_ordered_number(&mut counters, &line[..at]);
+            let marker = format!("{number}. ");
+            let range = block_prefix_range(line, prefix).or_else(|| {
+                LIST_PREFIXES
+                    .iter()
+                    .find_map(|kind| block_prefix_range(line, kind))
+            });
+            return match range {
+                Some(range) => {
+                    format!("{}{marker}{}", &line[..range.start], &line[range.end..])
+                }
+                None => format!("{}{marker}{}", &line[..at], &line[at..]),
+            };
+        }
         match block_prefix_range(line, prefix) {
-            Some(range) if remove => format!("{}{}", &line[..range.start], &line[range.end..]),
             Some(_) => line.to_string(),
-            None if prefix.trim_end() != ">" => match LIST_PREFIXES
+            None if !quote => match LIST_PREFIXES
                 .iter()
                 .find_map(|kind| block_prefix_range(line, kind))
             {
                 Some(range) => format!("{}{prefix}{}", &line[..range.start], &line[range.end..]),
-                None => format!("{prefix}{line}"),
+                None => {
+                    let at = list_context_end(line);
+                    format!("{}{prefix}{}", &line[..at], &line[at..])
+                }
             },
             None => format!("{prefix}{line}"),
         }
     })
 }
 
+/// Whether every touched line (ignoring blank separators in a multi-line
+/// selection) already carries the list/quote marker family `prefix` names.
+pub fn line_prefix_active(text: &str, selection: Range<usize>, prefix: &str) -> bool {
+    let selection = clamped(text, selection);
+    // The toolbar calls this for every block format on every frame; a huge
+    // selection does not need its highlight state that badly.
+    if selection.len() > 4096 {
+        return false;
+    }
+    let (first, last) = touched(text, &selection);
+    let lines = lines(text);
+    let skip_blank = prefix.trim_end() != ">" && first < last;
+    let mut any = false;
+    for index in first..=last {
+        let line = &text[lines[index].0..lines[index].1];
+        if skip_blank && line.trim().is_empty() {
+            continue;
+        }
+        if block_prefix_range(line, prefix).is_none() {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// The next ordered number for a line whose container prefix (indentation and
+/// quote markers) is `context`. Counters nest with the container so a deeper
+/// level restarts at 1 and returning to an outer level continues it.
+fn next_ordered_number(counters: &mut Vec<(String, usize)>, context: &str) -> usize {
+    if let Some(index) = counters.iter().position(|(seen, _)| seen == context) {
+        counters.truncate(index + 1);
+        counters[index].1 += 1;
+        counters[index].1
+    } else if counters
+        .last()
+        .is_some_and(|(seen, _)| context.starts_with(seen.as_str()))
+    {
+        counters.push((context.to_owned(), 1));
+        1
+    } else {
+        counters.clear();
+        counters.push((context.to_owned(), 1));
+        1
+    }
+}
+
 /// The list prefixes a line can carry, in the order a conversion checks them.
 const LIST_PREFIXES: [&str; 3] = ["- ", "1. ", "- [ ] "];
+
+/// The byte offset where a list marker goes: past leading indentation and
+/// blockquote markers.
+fn list_context_end(line: &str) -> usize {
+    let mut at = 0;
+    loop {
+        let spaces = line[at..]
+            .bytes()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        at += spaces;
+        let Some(after) = line[at..].strip_prefix('>') else {
+            break;
+        };
+        at = line.len() - after.len();
+        if line[at..].starts_with(' ') {
+            at += 1;
+        }
+    }
+    at
+}
 
 /// The byte range of the block prefix `prefix` names when `line` opens with
 /// it. A quote prefix covers one `>` level; a list prefix covers its marker
@@ -128,21 +243,7 @@ fn block_prefix_range(line: &str, prefix: &str) -> Option<Range<usize>> {
         }
         return Some(indent..end);
     }
-    let mut at = 0;
-    loop {
-        let spaces = line[at..]
-            .bytes()
-            .take_while(|byte| matches!(byte, b' ' | b'\t'))
-            .count();
-        at += spaces;
-        let Some(after) = line[at..].strip_prefix('>') else {
-            break;
-        };
-        at = line.len() - after.len();
-        if line[at..].starts_with(' ') {
-            at += 1;
-        }
-    }
+    let at = list_context_end(line);
     let task = prefix.contains("[ ]");
     let mut rest = &line[at..];
     if prefix.starts_with(|ch: char| ch.is_ascii_digit()) {
@@ -2335,6 +2436,59 @@ mod tests {
         );
         // A quote wraps a list item instead of replacing its marker.
         assert_eq!(toggle_line_prefix("- item", 0..0, "> ").text, "> - item");
+    }
+
+    #[test]
+    fn ordered_prefix_numbers_each_touched_line() {
+        let out = toggle_line_prefix("one\ntwo\nthree", 0..13, "1. ");
+        assert_eq!(out.text, "1. one\n2. two\n3. three");
+        assert_eq!(out.selection, 0..out.text.chars().count());
+
+        let out = toggle_line_prefix("- one\n- two\n- three", 0..19, "1. ");
+        assert_eq!(out.text, "1. one\n2. two\n3. three");
+
+        let out = toggle_line_prefix("- [x] done\n- [ ] todo", 0..22, "1. ");
+        assert_eq!(out.text, "1. done\n2. todo");
+    }
+
+    #[test]
+    fn ordered_prefix_restarts_at_each_nesting_level() {
+        let out = toggle_line_prefix("a\n  b\n  c\nd", 0..12, "1. ");
+        assert_eq!(out.text, "1. a\n  1. b\n  2. c\n2. d");
+
+        let out = toggle_line_prefix("> a\n> b", 0..7, "1. ");
+        assert_eq!(out.text, "> 1. a\n> 2. b");
+    }
+
+    #[test]
+    fn list_prefix_leaves_blank_separator_lines_alone() {
+        let out = toggle_line_prefix("a\n\nb", 0..4, "- ");
+        assert_eq!(out.text, "- a\n\n- b");
+
+        let out = toggle_line_prefix("- a\n\n- b", 0..8, "- ");
+        assert_eq!(out.text, "a\n\nb");
+
+        let out = toggle_line_prefix("a\n\nb", 0..4, "1. ");
+        assert_eq!(out.text, "1. a\n\n2. b");
+    }
+
+    #[test]
+    fn list_prefix_stays_inside_quotes_and_indentation() {
+        assert_eq!(toggle_line_prefix("> item", 0..1, "- ").text, "> - item");
+        assert_eq!(
+            toggle_line_prefix("  item", 0..2, "- [ ] ").text,
+            "  - [ ] item"
+        );
+    }
+
+    #[test]
+    fn line_prefix_active_matches_the_list_family() {
+        assert!(line_prefix_active("1. a\n2. b", 0..9, "1. "));
+        assert!(!line_prefix_active("1. a\nb", 0..6, "1. "));
+        assert!(line_prefix_active("- a\n- [ ] b", 0..11, "- "));
+        assert!(line_prefix_active("- [x] done", 0..10, "- [ ] "));
+        assert!(line_prefix_active("> a\n> b", 0..7, "> "));
+        assert!(line_prefix_active("- a\n\n- b", 0..8, "- "));
     }
 
     #[test]
